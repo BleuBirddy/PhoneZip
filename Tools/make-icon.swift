@@ -39,6 +39,7 @@ ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
 let center: CGFloat = 512
 let junction: CGFloat = 470          // where the two sides meet, under the slider
 let splay: CGFloat = 20              // degrees each open side leans out
+let splayAngle = splay * .pi / 180   // the same, in radians
 let toothW: CGFloat = 78, toothH: CGFloat = 22, step: CGFloat = 40
 let tapeW: CGFloat = 120
 
@@ -66,7 +67,7 @@ func stitchLine(x: CGFloat, from y0: CGFloat, to y1: CGFloat) {
 
 // The dark gap inside the V, behind everything else.
 let reach: CGFloat = 640
-let lean = sin(splay * .pi / 180) * reach, rise = cos(splay * .pi / 180) * reach
+let lean = sin(splayAngle) * reach, rise = cos(splayAngle) * reach
 let opening = CGMutablePath()
 opening.move(to: CGPoint(x: center - 30, y: junction))
 opening.addLine(to: CGPoint(x: center - 30 - lean, y: junction - rise))
@@ -82,7 +83,7 @@ func openSide(out: CGFloat) {
     ctx.saveGState()
     ctx.translateBy(x: center + out * 30, y: junction)
     // The y axis is flipped, so a negative angle leans the left side left.
-    ctx.rotate(by: out * splay * .pi / 180)
+    ctx.rotate(by: out * splayAngle)
     let tapeX = out < 0 ? -tapeW - 40 : 40
     ctx.setFillColor(tape)
     ctx.fill(CGRect(x: tapeX, y: -reach, width: tapeW, height: reach))
@@ -103,7 +104,7 @@ ctx.restoreGState()
 // Closed part, below the slider: tape on both sides, teeth interlocking.
 // Its top flares out to meet the leaning tapes where they were clipped.
 let half = toothW + 70
-let flare = 40 + tapeW / cos(splay * .pi / 180)
+let flare = 40 + tapeW / cos(splayAngle)
 let closedTape = CGMutablePath()
 closedTape.move(to: CGPoint(x: center - 30 - flare, y: junction))
 closedTape.addLine(to: CGPoint(x: center + 30 + flare, y: junction))
