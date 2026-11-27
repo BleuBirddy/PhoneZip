@@ -344,20 +344,22 @@ enum DriveTransfer {
             if locked > 0 {
                 report.problems.append("\(locked) photo(s) can't be deleted on this iPhone (synced from a computer), so they were kept.")
             }
-            if !assets.isEmpty { do {
-                // iOS shows its own "Allow PhoneZip to delete N photos?" prompt
-                // here; apps can't skip it. Deleted photos go to Recently Deleted.
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.deleteAssets(assets as NSFastEnumeration)
+            if !assets.isEmpty {
+                do {
+                    // iOS shows its own "Allow PhoneZip to delete N photos?" prompt
+                    // here; apps can't skip it. Deleted photos go to Recently Deleted.
+                    try await PHPhotoLibrary.shared().performChanges {
+                        PHAssetChangeRequest.deleteAssets(assets as NSFastEnumeration)
+                    }
+                    report.photosDeleted = assets.count
+                } catch {
+                    if (error as? PHPhotosError)?.code == .userCancelled {
+                        report.photosDeclined = assets.count
+                    } else {
+                        report.problems.append("Photos: \(error.localizedDescription)")
+                    }
                 }
-                report.photosDeleted = assets.count
-            } catch {
-                if (error as? PHPhotosError)?.code == .userCancelled {
-                    report.photosDeclined = assets.count
-                } else {
-                    report.problems.append("Photos: \(error.localizedDescription)")
-                }
-            } }
+            }
         }
 
         // A document edited after it was copied is newer than its copy.
