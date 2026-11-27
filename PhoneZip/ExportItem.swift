@@ -98,21 +98,15 @@ struct ZipPathAllocator {
         // Windows and many zip tools expect the single-character form, and
         // otherwise show "Cafe??" or treat two spellings as different files.
         let path = Self.portable(path.precomposedStringWithCanonicalMapping)
-        guard used.contains(path.lowercased()) else {
-            used.insert(path.lowercased())
-            return path
-        }
         let ns = path as NSString
         let ext = ns.pathExtension
         let stem = ns.deletingPathExtension
+        var candidate = path
         var n = 2
-        while true {
-            let candidate = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
-            if !used.contains(candidate.lowercased()) {
-                used.insert(candidate.lowercased())
-                return candidate
-            }
+        while !used.insert(candidate.lowercased()).inserted {
+            candidate = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
             n += 1
         }
+        return candidate
     }
 }
