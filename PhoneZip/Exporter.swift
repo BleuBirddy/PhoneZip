@@ -105,8 +105,9 @@ final class Exporter: ObservableObject {
                 try Task.checkCancellation()
                 let staging = try Self.makeStaging()
                 defer { try? FileManager.default.removeItem(at: staging) }
-                zip = Self.newZipURL(Self.exportName(for: items))
-                var part = try await Self.buildZip(items, from: 0, carrying: nil, to: zip!, appending: false,
+                let zipURL = Self.newZipURL(Self.exportName(for: items))
+                zip = zipURL
+                var part = try await Self.buildZip(items, from: 0, carrying: nil, to: zipURL, appending: false,
                                                    staging: staging, batchSize: nil) { done, current in
                     Task { @MainActor in self?.show(.running(part: 0, done: done, total: items.count, current: current)) }
                 }
@@ -121,7 +122,7 @@ final class Exporter: ObservableObject {
                 if !part.held.isEmpty {
                     let held = Self.allowingICloud(part.held)
                     if await self?.askAboutICloud(held) == true {
-                        part = try await Self.buildZip(held, from: 0, carrying: nil, to: zip!, appending: true,
+                        part = try await Self.buildZip(held, from: 0, carrying: nil, to: zipURL, appending: true,
                                                        staging: staging, batchSize: nil) { done, current in
                             Task { @MainActor in self?.show(.running(part: 0, done: done, total: held.count, current: current)) }
                         }
@@ -129,7 +130,7 @@ final class Exporter: ObservableObject {
                         skipped += part.skipped
                         // Asked once already; a file that still won't download is just skipped.
                         for item in part.held { Self.leaveOut(item, in: &manifest) }
-                        skipped += part.held.map { "\($0.pathInZip): couldn't be downloaded from iCloud" }
+                        skipped += part.held.map { Self.notDownloaded($0) }
                     } else {
                         try Task.checkCancellation()
                         leftInICloud = held
@@ -140,16 +141,16 @@ final class Exporter: ObservableObject {
                 // The list of what didn't make it goes inside the zip.
                 let inICloud = leftInICloud.map(\.pathInZip)
                 if !skipped.isEmpty || !inICloud.isEmpty {
-                    try Self.appendReport(Self.skippedReport(skipped, inICloud: inICloud), to: zip!)
+                    try Self.appendReport(Self.skippedReport(skipped, inICloud: inICloud), to: zipURL)
                 }
-                let checked = try DriveTransfer.verifyZip(zip!) { done, total, current in
+                let checked = try DriveTransfer.verifyZip(zipURL) { done, total, current in
                     Task { @MainActor in self?.show(.checking(part: 0, done: done, total: total, current: current)) }
                 }
                 let inZip = Array(manifest.assetPaths.values.joined()) + manifest.files.keys
-                outcome = .finished(Result(zip: zip!, bytes: Self.fileSize(zip!),
+                let damaged = inZip.filter { !checked.contains($0) }.count
+                outcome = .finished(Result(zip: zipURL, bytes: Self.fileSize(zipURL),
                                            skipped: skipped.count, inICloud: inICloud.count,
-                                           manifest: manifest, checkedInZip: checked,
-                                           damaged: inZip.filter { !checked.contains($0) }.count))
+                                           manifest: manifest, checkedInZip: checked, damaged: damaged))
             } catch is CancellationError {
                 if let zip { try? FileManager.default.removeItem(at: zip) }
                 outcome = .idle
@@ -231,11 +232,13 @@ final class Exporter: ObservableObject {
                             summary!.parts = number
                             throw error
                         }
-                        if !copy.zipRemoved { keepZip(except: copy.verified) }
+                        if !copy.zipRemoved {
+                            keepZip(except: copy.verified)
+                            summary!.zipsKept += 1
+                        }
                         summary!.parts = number
                         summary!.verified.formUnion(copy.verified)
                         summary!.failed += copy.failed
-                        if !copy.zipRemoved { summary!.zipsKept += 1 }
                         next = part.next
                         carried = part.carried
                     }
@@ -249,7 +252,7 @@ final class Exporter: ObservableObject {
                         let stillHeld = try await copyInParts(held)
                         pending = stillHeld
                         for item in stillHeld { Self.leaveOut(item, in: &summary!.manifest) }
-                        skipped += stillHeld.map { "\($0.pathInZip): couldn't be downloaded from iCloud" }
+                        skipped += stillHeld.map { Self.notDownloaded($0) }
                         summary!.skipped += stillHeld.count
                     } else {
                         try Task.checkCancellation()
@@ -300,11 +303,12 @@ final class Exporter: ObservableObject {
             var problem: String?
             var folder: URL?
             do {
-                folder = try DriveTransfer.makeFolder(named: result.zip.deletingPathExtension().lastPathComponent, on: drive)
-                let copy = try DriveTransfer.copy(zip: result.zip, into: folder!) { done, total, current in
+                let made = try DriveTransfer.makeFolder(named: result.zip.deletingPathExtension().lastPathComponent, on: drive)
+                folder = made
+                let copy = try DriveTransfer.copy(zip: result.zip, into: made) { done, total, current in
                     Task { @MainActor in self?.show(.moving(part: 0, done: done, total: total, current: current)) }
                 }
-                var summary = DriveSummary(folder: folder!, parts: 1, manifest: result.manifest,
+                var summary = DriveSummary(folder: made, parts: 1, manifest: result.manifest,
                                            verified: copy.verified, failed: copy.failed,
                                            skipped: result.skipped, inICloud: result.inICloud, zipsKept: copy.zipRemoved ? 0 : 1,
                                            driveAccess: drive)
@@ -511,6 +515,12 @@ final class Exporter: ObservableObject {
         if case .photoResource(let photo) = item { manifest.incompleteAssets.insert(photo.assetID) }
     }
 
+    /// The "Skipped files.txt" line for a file the user agreed to download
+    /// that still didn't come in from iCloud.
+    private nonisolated static func notDownloaded(_ item: ExportItem) -> String {
+        "\(item.pathInZip): couldn't be downloaded from iCloud"
+    }
+
     /// "iPhone Export 2024-05-01 18.30 - Photos, Videos & Documents": the
     /// name says what is inside, taken from what was actually found.
     private nonisolated static func exportName(for items: [ExportItem]) -> String {
@@ -555,10 +565,9 @@ final class Exporter: ObservableObject {
         FileManager.default.temporaryDirectory.appendingPathComponent("staging", isDirectory: true)
 
     private nonisolated static func makeStaging() throws -> URL {
-        let staging = stagingFolder
-        try? FileManager.default.removeItem(at: staging)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        return staging
+        try? FileManager.default.removeItem(at: stagingFolder)
+        try FileManager.default.createDirectory(at: stagingFolder, withIntermediateDirectories: true)
+        return stagingFolder
     }
 
     /// Fills one zip, starting at `items[start]`. Without a `batchSize` the zip
@@ -591,7 +600,7 @@ final class Exporter: ObservableObject {
 
         func skip(_ item: ExportItem, _ reason: String) {
             skipped.append("\(item.pathInZip): \(reason)")
-            if case .photoResource(let photo) = item { manifest.incompleteAssets.insert(photo.assetID) }
+            leaveOut(item, in: &manifest)
         }
 
         while index < items.count {
@@ -728,7 +737,8 @@ final class Exporter: ObservableObject {
             case .photo: try Shrinker.shrinkPhoto(temp, to: shrunk)
             case .video: try await Shrinker.shrinkVideo(temp, to: shrunk, fileType: Shrinker.videoFileType(forExtension: ext))
             }
-            if fileSize(shrunk) > 0 && fileSize(shrunk) < fileSize(temp) {
+            let shrunkSize = fileSize(shrunk)
+            if shrunkSize > 0 && shrunkSize < fileSize(temp) {
                 try? FileManager.default.removeItem(at: temp)
                 return Prepared(url: shrunk, pathInZip: photo.pathInZip, shrunk: true)
             }
@@ -754,7 +764,7 @@ final class Exporter: ObservableObject {
         }
     }
 
-    private nonisolated static func fileSize(_ url: URL) -> Int64 {
+    nonisolated static func fileSize(_ url: URL) -> Int64 {
         Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
@@ -765,7 +775,7 @@ final class Exporter: ObservableObject {
         // (zips and staged files). Real free space can't be used for this in
         // the simulator, where the "drive" is on the same disk.
         if let limit = UserDefaults.standard.string(forKey: "PZFreeLimit").flatMap({ Int64($0) }) {
-            let held = [documents, FileManager.default.temporaryDirectory.appendingPathComponent("staging")]
+            let held = [documents, stagingFolder]
                 .flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
                 .reduce(Int64(0)) { $0 + fileSize($1) }
             return minimumFreeBytes + limit - held
