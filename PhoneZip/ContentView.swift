@@ -42,9 +42,7 @@ struct ContentView: View {
         if keepOriginalVideos && !includePhotos { return nil }
         return SpaceSaver(keepOriginalVideos: keepOriginalVideos || !includeVideos)
     }
-    private var hasSomethingToExport: Bool {
-        (canSeePhotos && (includePhotos && counts.photos > 0 || includeVideos && counts.videos > 0)) || !folders.isEmpty
-    }
+    private var hasSomethingToExport: Bool { exportsPhotoLibrary || !folders.isEmpty }
 
     var body: some View {
         NavigationStack {
@@ -237,8 +235,7 @@ struct ContentView: View {
             case .checking(let part, let done, let total, let current) where total > 0:
                 progress(part > 0 ? "Part \(part): checking the zip" : "Checking the zip", done, total, current)
             case .running(let part, let done, let total, let current) where total > 0:
-                let verb = exporter.fromICloud ? "downloading from iCloud"
-                    : saver != nil ? "shrinking and zipping" : "zipping"
+                let verb = zippingVerb
                 progress(part > 0 ? "Part \(part): \(verb)" : verb.prefix(1).uppercased() + verb.dropFirst(),
                          done, total, current)
             case .moving(let part, let done, let total, let current) where total > 0:
@@ -265,6 +262,13 @@ struct ContentView: View {
                 Text("Keep PhoneZip open. If you switch apps, iOS may pause the export.")
             }
         }
+    }
+
+    /// What the zipping step is doing right now, for the progress title.
+    private var zippingVerb: String {
+        if exporter.fromICloud { return "downloading from iCloud" }
+        if saver != nil { return "shrinking and zipping" }
+        return "zipping"
     }
 
     private func progress(_ title: String, _ done: Int, _ total: Int, _ current: String) -> some View {
@@ -438,22 +442,21 @@ struct ContentView: View {
 
     /// What deleting will do, spelled out before anything happens.
     private var deleteWarning: String {
-        let manifest: ExportManifest, safe: Set<String>, whereSafe: String
+        let manifest: ExportManifest, safe: Set<String>, whereSafe: String, zipOnly: String
         switch exporter.state {
         case .moved(let summary):
             (manifest, safe) = (summary.manifest, summary.safe)
             whereSafe = summary.keptInZips.isEmpty ? "are safely on the drive" : "each have a checked copy (on the drive, or in a zip kept on this iPhone)"
+            zipOnly = ""
         case .finished(let result):
             (manifest, safe) = (result.manifest, result.checkedInZip)
             whereSafe = "are in the zip, which was checked"
+            zipOnly = "\n\nThe zip will then be the only copy, and it is on this iPhone. Move it to a drive or computer before deleting it, or they are gone."
         default:
             return ""
         }
         let photos = DriveTransfer.deletableAssets(manifest, verified: safe).count
         let files = DriveTransfer.deletableFiles(manifest, verified: safe).count
-        let zipOnly = if case .finished = exporter.state {
-            "\n\nThe zip will then be the only copy, and it is on this iPhone. Move it to a drive or computer before deleting it, or they are gone."
-        } else { "" }
         return """
         \(photos.formatted()) photos and videos and \(files.formatted()) files will be deleted from this iPhone. They \(whereSafe).\(zipOnly)
 
@@ -500,7 +503,7 @@ struct ContentView: View {
             ForEach(exports, id: \.self) { url in
                 ShareLink(item: url) {
                     LabeledContent(url.deletingPathExtension().lastPathComponent,
-                                   value: ByteCountFormatter.string(fromByteCount: fileSize(url), countStyle: .file))
+                                   value: ByteCountFormatter.string(fromByteCount: Exporter.fileSize(url), countStyle: .file))
                 }
             }
             .onDelete { offsets in zipsToDelete = offsets.map { exports[$0] } }
@@ -568,10 +571,6 @@ struct ContentView: View {
 
     private func refreshDrive() {
         drive = DriveStore.recall()
-    }
-
-    private func fileSize(_ url: URL) -> Int64 {
-        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
     private func isPresent<T>(_ value: Binding<T?>) -> Binding<Bool> {
