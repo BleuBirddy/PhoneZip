@@ -166,6 +166,66 @@ final class PhoneZipTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: drive.appendingPathComponent("a.txt")), Data("was here first".utf8))
     }
 
+    // MARK: Paths in the zip
+
+    func testEntryPathsThatCouldEscapeTheFolderAreRefused() {
+        let folder = URL(fileURLWithPath: "/private/var/drive/Export", isDirectory: true)
+        for path in ["../x.txt", "a/../../x.txt", "..", "/etc/x.txt", "a//b.txt", "./a.txt", "a/./b.txt", "a/", ""] {
+            XCTAssertNil(DriveTransfer.safeDestination(path, in: folder), path)
+        }
+        // Dots inside a name are just part of the name.
+        XCTAssertEqual(DriveTransfer.safeDestination("Notes/v1..2.txt", in: folder)?.path,
+                       "/private/var/drive/Export/Notes/v1..2.txt")
+        // The folder's own spelling is kept, even where no such folder exists.
+        XCTAssertEqual(DriveTransfer.safeDestination("Photos/2024/2024-05/IMG_0001.HEIC", in: folder)?.path,
+                       "/private/var/drive/Export/Photos/2024/2024-05/IMG_0001.HEIC")
+    }
+
+    /// USB drives on iOS are reached through /private/var/…. Standardizing
+    /// shortens an existing folder there to /var/… but leaves a file not yet
+    /// written as /private/var/…, and comparing the two once refused every file
+    /// on a real drive as an "unsafe path in zip" (the simulator has no
+    /// /private in its paths, so nothing else here caught it).
+    func testCopyWorksWhenTheDrivePathStartsWithPrivate() throws {
+        let drive = try privateFolder()
+        defer { try? FileManager.default.removeItem(at: drive) }
+        try XCTSkipIf(drive.standardizedFileURL.path == drive.path,
+                      "Foundation no longer shortens \(drive.path), so the case that broke can't be set up here")
+        let zip = temp.appendingPathComponent("live.zip")
+        try writeZip([("Photos/2024/2024-05/IMG_0001.HEIC", Data("still".utf8)),
+                      ("Photos/2024/2024-05/IMG_0001.MOV", Data("video".utf8))], to: zip)
+
+        let copy = try DriveTransfer.copy(zip: zip, into: drive) { _, _, _ in }
+
+        XCTAssertTrue(copy.failed.isEmpty, copy.failed.joined(separator: "\n"))
+        XCTAssertEqual(copy.verified, ["Photos/2024/2024-05/IMG_0001.HEIC", "Photos/2024/2024-05/IMG_0001.MOV"])
+        XCTAssertTrue(copy.zipRemoved)
+        XCTAssertEqual(try Data(contentsOf: drive.appendingPathComponent("Photos/2024/2024-05/IMG_0001.MOV")),
+                       Data("video".utf8))
+    }
+
+    /// A new, empty folder spelled with a leading /private that can also be
+    /// reached without it: under the app's own tmp on a device (/var is a link
+    /// to /private/var), under /tmp in the simulator (which runs on the Mac).
+    private func privateFolder() throws -> URL {
+        let name = "drive-" + UUID().uuidString
+        let base: String
+        if temp.path.hasPrefix("/private/") {
+            base = temp.path
+        } else if temp.path.hasPrefix("/var/") {
+            base = "/private" + temp.path
+        } else {
+            base = "/private/tmp"
+        }
+        let folder = URL(fileURLWithPath: base, isDirectory: true).appendingPathComponent(name, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        } catch {
+            throw XCTSkip("can't make a folder under \(base): \(error.localizedDescription)")
+        }
+        return folder
+    }
+
     // MARK: Listing documents
 
     func testFolderListingSkipsHiddenFilesAndKeepsSubfolders() throws {

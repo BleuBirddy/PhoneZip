@@ -219,7 +219,9 @@ enum DriveTransfer {
     private static func makeParents(of dest: URL, in folder: URL, recording created: inout [URL]) throws {
         var missing: [URL] = []
         var parent = dest.deletingLastPathComponent()
-        while parent.path.count > folder.standardizedFileURL.path.count, !FileManager.default.fileExists(atPath: parent.path) {
+        // Plain paths on both sides, as in `safeDestination`: a standardized
+        // folder can be eight characters shorter ("/private" dropped).
+        while parent.path.count > folder.path.count, !FileManager.default.fileExists(atPath: parent.path) {
             missing.append(parent)
             parent = parent.deletingLastPathComponent()
         }
@@ -231,11 +233,18 @@ enum DriveTransfer {
 
     /// Where an entry goes, or nil if its path would escape the folder
     /// ("../" tricks). Our own zips never contain those, but the check is cheap.
-    private static func safeDestination(_ path: String, in folder: URL) -> URL? {
+    ///
+    /// Checking the parts is enough: with no leading "/" and no empty, "." or
+    /// ".." part, the joined path can only point inside `folder`. Don't
+    /// standardize both sides and compare prefixes instead. `standardizedFileURL`
+    /// drops a leading "/private" only when the shorter path already exists, so
+    /// a drive folder (which exists) comes back as "/var/…" while a file not yet
+    /// written stays "/private/var/…". USB drives on iOS are reached through
+    /// /private/var/…, so that check refused every file on a real drive.
+    static func safeDestination(_ path: String, in folder: URL) -> URL? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard !path.hasPrefix("/"), !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
-        let dest = folder.appendingPathComponent(path).standardizedFileURL
-        return dest.path.hasPrefix(folder.standardizedFileURL.path + "/") ? dest : nil
+        return folder.appendingPathComponent(path, isDirectory: false)
     }
 
     /// Asks the drive to actually store the file, not just hold it in a write
