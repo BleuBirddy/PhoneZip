@@ -49,7 +49,56 @@ struct ExportManifest {
     }
 }
 
+/// A run of batches as saved on disk, so it can carry on if iOS closes the
+/// app between two parts. Only what is in a checked zip is recorded as done;
+/// anything else is tried again.
+struct BatchProgress: Codable {
+    var name: String
+    var photos: Bool
+    var videos: Bool
+    /// nil when Save Space was off.
+    var keepOriginalVideos: Bool?
+    /// The picked folders, as bookmarks that keep the permission to read them.
+    var folders: [Data]
+    var limitedPhotoAccess: Bool
+    /// File names in Documents of the finished parts, and their total size.
+    var zips: [String] = []
+    var bytes: Int64 = 0
+    var done: Set<String> = []
+    /// The zip being written. Still set after a relaunch, it is half a zip.
+    var building: String?
+
+    static let file = URL.applicationSupportDirectory.appendingPathComponent("batches.json")
+
+    static func load() -> BatchProgress? {
+        (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(BatchProgress.self, from: $0) }
+    }
+
+    func save() {
+        try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(self).write(to: Self.file, options: .atomic)
+    }
+
+    static func forget() {
+        try? FileManager.default.removeItem(at: file)
+    }
+}
+
 extension ExportItem {
+    /// Tells a file apart across launches. A file changed since it was zipped
+    /// gets a new key, so it is zipped again.
+    /// `copied` is a document's date as read when it was copied; without it
+    /// the date on disk now is used.
+    func resumeKey(copied: Date? = nil) -> String {
+        switch self {
+        case .photoResource(let photo):
+            return "photo|\(photo.assetID)|\(photo.resource.type.rawValue)|\(photo.modified?.timeIntervalSince1970 ?? 0)"
+        case .file(let url, let path):
+            let changed = (copied ?? FolderSource.modificationDate(url))?.timeIntervalSince1970 ?? 0
+            return "file|\(path)|\(expectedSizes.source)|\(changed)"
+        }
+    }
+
     /// Photos count once however many files they have (Live Photo video, RAW,
     /// original), so a batch of 500 means 500 things in Photos.
     var unit: String {
@@ -70,6 +119,19 @@ extension ExportItem {
         switch self {
         case .photoResource(let photo): photo.pathInZip
         case .file(_, let path): path
+        }
+    }
+
+    /// Before fetching it: the size it is now, and the size expected to go in
+    /// the zip (smaller when Save Space re-encodes it). 0 when unknown.
+    var expectedSizes: (source: Int64, zipped: Int64) {
+        switch self {
+        case .photoResource(let photo):
+            let source = PhotoSource.reportedSize(photo.resource)
+            return (source, photo.shrink.map { Shrinker.expectedSize($0, of: source, seconds: photo.seconds) } ?? source)
+        case .file(let url, _):
+            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            return (size, size)
         }
     }
 }

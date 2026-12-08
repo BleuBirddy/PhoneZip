@@ -24,6 +24,8 @@ struct ContentView: View {
     @State private var confirmingDelete = false
     /// Saved zips swiped away, waiting for a yes: a zip can be the only copy.
     @State private var zipsToDelete: [URL]?
+    /// The batch whose zip is about to be deleted, waiting for a yes.
+    @State private var partToDelete: Exporter.BatchPause?
 
     /// Save Space: re-encode photos (and videos, unless kept) to shrink the
     /// export. Lossy, so starting one always asks first.
@@ -60,9 +62,18 @@ struct ContentView: View {
                     movedSection(summary)
                 case .cleaned(let report):
                     cleanedSection(report)
+                case .askingSpace(let space):
+                    spaceWarning(space)
+                case .batchReady(let pause):
+                    batchReadySection(pause)
+                case .batched(let summary):
+                    batchedSection(summary)
                 case .idle, .failed:
                     if case .failed(let message) = exporter.state {
                         Section { Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
+                    }
+                    if let unfinished = exporter.unfinished {
+                        unfinishedSection(unfinished)
                     }
                     photosSection
                     foldersSection
@@ -76,7 +87,7 @@ struct ContentView: View {
                         }
                         .disabled(!hasSomethingToExport)
                     } footer: {
-                        Text("Keeps one zip on this iPhone, so it needs free space about the size of everything you export.")
+                        Text("Keeps one zip on this iPhone, so it needs free space about the size of everything you export. If there isn't room, PhoneZip says so first and can make it in batches that you move off one at a time.")
                     }
                 }
                 if !exports.isEmpty && !exporter.isBusy {
@@ -120,6 +131,13 @@ struct ContentView: View {
             } message: { zips in
                 Text("\(zips.map(\.lastPathComponent).joined(separator: ", ")) is deleted for good, not moved to Recently Deleted. If you deleted the originals after making it, this zip is the only copy: make sure it is on a drive or computer first.")
             }
+            .alert("Delete Part \(partToDelete?.part ?? 0)?", isPresented: isPresent($partToDelete), presenting: partToDelete) { _ in
+                Button("Delete and Continue", role: .destructive) { exporter.continueBatches(deletingZip: true) }
+                Button("Keep It", role: .cancel) {}
+                    .keyboardShortcut(.defaultAction)
+            } message: { pause in
+                Text("\(pause.zip.lastPathComponent) is deleted for good, not moved to Recently Deleted. Only do this once you've copied it somewhere else.")
+            }
             .alert("Delete from this iPhone?", isPresented: $confirmingDelete) {
                 Button("Delete", role: .destructive) {
                     switch exporter.state {
@@ -135,10 +153,13 @@ struct ContentView: View {
                 Text(deleteWarning)
             }
         }
-        .task { refreshPhotos(); refreshDrive() }
+        // The list is read again: starting up may have removed half a zip.
+        .task { refreshPhotos(); refreshDrive(); exports = Exporter.existingExports() }
         // Access can change in Settings, and drives get plugged in, while
         // the app is in the background.
-        .onChange(of: scenePhase) { _, phase in if phase == .active { refreshPhotos(); refreshDrive() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshPhotos(); refreshDrive(); exporter.recheckBatchZip() }
+        }
         .onChange(of: exporter.isBusy) { _, busy in
             if !busy { exports = Exporter.existingExports(); refreshPhotos(); refreshDrive() }
         }
@@ -259,7 +280,7 @@ struct ContentView: View {
                 Text("Keep PhoneZip open and the drive plugged in. Every file is read back from the drive to make sure it copied correctly.")
             } else if case .deleting = exporter.state {
                 Text("Only originals whose copy was checked are deleted.")
-            } else if case .running(let part, _, _, _) = exporter.state, part > 0 {
+            } else if case .running(let part, _, _, _) = exporter.state, part > 0, !exporter.batching {
                 Text("Keep PhoneZip open and the drive plugged in. Parts already copied stay on the drive if you cancel.")
             } else {
                 Text("Keep PhoneZip open. If you switch apps, iOS may pause the export.")
@@ -303,6 +324,122 @@ struct ContentView: View {
             Text("Download from iCloud?")
         } footer: {
             Text("Everything already on this iPhone has been exported. These photos are stored in iCloud (\"Optimize iPhone Storage\"), and only a small preview is on the phone. Downloading them can take a while and may use mobile data. If you leave them out, they're listed in \"Skipped files.txt\" and won't be deleted from this iPhone.")
+        }
+    }
+
+    // MARK: Zips in batches
+
+    private func spaceWarning(_ space: Exporter.SpaceEstimate) -> some View {
+        Section {
+            Label("There isn't room for one zip of everything", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+            LabeledContent("Needs about", value: size(space.needed))
+            LabeledContent("Free for it", value: "about " + size(space.free))
+            LabeledContent("Batches", value: "about \(space.batches.formatted())")
+            Button {
+                exporter.answerSpace(.batches)
+            } label: {
+                Label("Make It in Batches", systemImage: "square.stack")
+            }
+            if let drive {
+                Button {
+                    exporter.answerSpace(.drive(drive))
+                } label: {
+                    Label("Copy to \(drive.name) Instead", systemImage: "externaldrive.fill")
+                }
+            }
+            Button("Cancel", role: .cancel) { exporter.answerSpace(.cancel) }
+        } header: {
+            Text("Not Enough Space")
+        } footer: {
+            Text("Settings may show more free space, because it counts cache iOS only clears when it needs the room. PhoneZip also leaves 500 MB spare. In batches, you move each zip off this iPhone before the next one is made."
+                 + (saver == nil ? "" : " With Save Space these sizes are estimates."))
+        }
+    }
+
+    private func unfinishedSection(_ progress: BatchProgress) -> some View {
+        Section {
+            LabeledContent("Parts made", value: progress.zips.count.formatted())
+            Button {
+                exporter.resumeBatches()
+            } label: {
+                Label("Continue Batches", systemImage: "arrow.clockwise")
+            }
+            Button("Forget It") { exporter.forgetBatches() }
+        } header: {
+            Text("Unfinished Batches")
+        } footer: {
+            Text("\(progress.name) was cut off. Continuing makes zips of what isn't in a finished part yet. Forget It keeps the zips already made.")
+        }
+    }
+
+    private func batchReadySection(_ pause: Exporter.BatchPause) -> some View {
+        Section {
+            Label("Part \(pause.part) is ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            LabeledContent(pause.zip.lastPathComponent, value: size(pause.bytes))
+            if pause.damaged > 0 {
+                Text("\(pause.damaged) file(s) didn't read back correctly from this zip, so don't count on those copies. Their originals are still on this iPhone.")
+                    .foregroundStyle(.red)
+            }
+            if pause.noRoom {
+                Text("Still not enough room for the next file, which needs about \(size(pause.needed)) free. "
+                     + (pause.zipGone ? "Free up some space, then continue." : "Move this zip off the iPhone and delete it, or free up other space."))
+                    .foregroundStyle(.orange)
+            }
+            if pause.zipGone {
+                Button("Continue") { exporter.continueBatches(deletingZip: false) }
+            } else {
+                ShareLink(item: pause.zip) { Label("Share or Save…", systemImage: "square.and.arrow.up") }
+                Button("Delete Part \(pause.part) and Continue", role: .destructive) { partToDelete = pause }
+            }
+            Button("Stop Here") { exporter.stopBatches() }
+        } header: {
+            Text("Move This Zip Off")
+        } footer: {
+            Text("Copy it to a computer or another device before deleting it here. Saving it somewhere else on this iPhone doesn't free any space. If the app gets closed, it can carry on from here.")
+        }
+    }
+
+    private func batchedSection(_ summary: Exporter.BatchSummary) -> some View {
+        let here = summary.zips.filter { FileManager.default.fileExists(atPath: $0.path) }.count
+        return Section {
+            if let stopped = summary.stopped {
+                Label(stopped, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            } else if summary.skipped > 0 || summary.damaged > 0 {
+                Label("Finished, but not everything made it", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else {
+                Label("Finished", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+            if summary.stopped != nil && exporter.unfinished != nil {
+                Text("Tap Done, then Continue Batches to carry on.")
+            }
+            LabeledContent("Parts made", value: summary.zips.count.formatted())
+            LabeledContent("Total size", value: size(summary.bytes))
+            if here > 0 {
+                LabeledContent("Zips still on this iPhone", value: here.formatted())
+            }
+            if summary.notZipped > 0 {
+                Text("\(summary.notZipped) file(s) weren't zipped.").foregroundStyle(.orange)
+            }
+            if summary.skipped > 0 {
+                Text("\(summary.skipped) item(s) couldn't be read.").foregroundStyle(.orange)
+            }
+            if summary.inICloud > 0 {
+                Text("\(summary.inICloud) photo file(s) were left in iCloud, as you chose.").foregroundStyle(.secondary)
+            }
+            if summary.damaged > 0 {
+                Text("\(summary.damaged) file(s) didn't read back correctly from their zip, so those copies can't be trusted. Export them again.")
+                    .foregroundStyle(.red)
+            }
+            if let report = summary.report {
+                Text("Their names are in \"\(report)\", in Files › On My iPhone › PhoneZip.")
+            }
+            Button("Done") { exporter.reset() }
+        } header: {
+            Text("Made in Batches")
+        } footer: {
+            Text("Nothing was deleted from this iPhone: these zips left the phone, so PhoneZip can't check them later. Use Copy to Drive to have originals deleted after every copy is checked.")
         }
     }
 
@@ -357,11 +494,11 @@ struct ContentView: View {
     }
 
     private func movedSection(_ summary: Exporter.DriveSummary) -> some View {
-        let photos = DriveTransfer.deletableAssets(summary.manifest, verified: summary.safe).count
-        let files = DriveTransfer.deletableFiles(summary.manifest, verified: summary.safe).count
+        let photos = DriveTransfer.deletableAssets(summary.manifest, verified: summary.verified).count
+        let files = DriveTransfer.deletableFiles(summary.manifest, verified: summary.verified).count
         return Section {
-            if let stopped = summary.stopped {
-                Label(stopped, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            if let warning = summary.warning {
+                Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
             } else {
                 Label("Copied and checked", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
             }
@@ -398,7 +535,7 @@ struct ContentView: View {
                 Button("Delete Originals from iPhone…", role: .destructive) { confirmingDelete = true }
             } else {
                 // Say why, instead of a grey button that looks broken.
-                Label(summary.safe.isEmpty
+                Label(summary.verified.isEmpty
                       ? "Nothing can be deleted from this iPhone: none of the copies on the drive could be confirmed, so every original stays."
                       : "Nothing can be deleted from this iPhone: what was copied is lower quality or incomplete, so every original stays.",
                       systemImage: "lock.shield")
@@ -411,7 +548,9 @@ struct ContentView: View {
             if summary.stopped != nil {
                 Text("Only what was copied and checked can be deleted. Run it again later for the rest; it starts a new folder on the drive.")
             } else if summary.zipsKept > 0 {
-                Text("\(summary.zipsKept == 1 ? "A zip was" : "\(summary.zipsKept) zips were") kept on this iPhone because some of their files didn't copy correctly.")
+                Text("\(summary.zipsKept == 1 ? "A zip was" : "\(summary.zipsKept) zips were") kept on this iPhone because some of their files didn't copy correctly. A copy in a zip on this iPhone doesn't count for deleting, so those originals stay.")
+            } else if summary.warning != nil {
+                Text("No zips were left on this iPhone.")
             } else {
                 Text("No zips were left on this iPhone; the drive has everything unzipped.")
             }
@@ -441,8 +580,8 @@ struct ContentView: View {
         let manifest: ExportManifest, safe: Set<String>, whereSafe: String
         switch exporter.state {
         case .moved(let summary):
-            (manifest, safe) = (summary.manifest, summary.safe)
-            whereSafe = summary.keptInZips.isEmpty ? "are safely on the drive" : "each have a checked copy (on the drive, or in a zip kept on this iPhone)"
+            (manifest, safe) = (summary.manifest, summary.verified)
+            whereSafe = "are safely on the drive"
         case .finished(let result):
             (manifest, safe) = (result.manifest, result.checkedInZip)
             whereSafe = "are in the zip, which was checked"
@@ -568,6 +707,10 @@ struct ContentView: View {
 
     private func refreshDrive() {
         drive = DriveStore.recall()
+    }
+
+    private func size(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(bytes, 0), countStyle: .file)
     }
 
     private func fileSize(_ url: URL) -> Int64 {

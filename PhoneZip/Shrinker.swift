@@ -72,6 +72,19 @@ enum Shrinker {
         }
     }
 
+    /// A deliberately generous guess at a re-encoded file's size, for working
+    /// out whether an export will fit. Photos: 70% of the original (they
+    /// usually come out nearer half). Videos: 2 MB per second; 4K random
+    /// noise, about the worst case, came out at 1.2 on a Mac and 1.55 in the
+    /// simulator. With no length to go on (a Live Photo's video), a video
+    /// counts at its full size.
+    static func expectedSize(_ kind: Kind, of source: Int64, seconds: Double) -> Int64 {
+        switch kind {
+        case .photo: source * 7 / 10
+        case .video: seconds > 0 ? min(source, Int64(seconds * 2_000_000)) : source
+        }
+    }
+
     static func videoFileType(forExtension ext: String) -> AVFileType {
         ["mp4", "m4v"].contains(ext.lowercased()) ? .mp4 : .mov
     }

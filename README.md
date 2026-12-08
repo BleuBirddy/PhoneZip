@@ -117,9 +117,16 @@ the full-quality original always stays on the phone.
 You can also skip the drive: **Create Zip Only** builds one zip of
 everything and leaves it in **Files › On My iPhone › PhoneZip** (and under
 Saved Zips, with a Share button) to move another way. Swiping a saved zip
-away asks first, since it is deleted for good and may be the only copy. That needs free space
-for the whole export, so it only suits smaller exports. **Move to Drive…**
-on the finished zip unzips and checks it the same way.
+away asks first, since it is deleted for good and may be the only copy.
+**Move to Drive…** on the finished zip unzips and checks it the same way.
+
+One zip needs free space for the whole export. When there isn't enough,
+PhoneZip says so before starting and offers to **Make It in Batches**: each
+zip fills the free space, then PhoneZip waits while you share or save it
+somewhere else and delete it from the phone, and makes the next one. Because
+those zips leave the phone, batches never offer to delete originals. If iOS
+closes the app, the main screen offers **Continue Batches**, which zips what
+isn't in a finished part yet.
 
 ### What deleting does
 
@@ -127,7 +134,8 @@ on the finished zip unzips and checks it the same way.
   deleted. A photo is deleted only if *all* its files (edit, original, Live
   Photo video, RAW) were exported and matched, so an export that stopped
   partway never deletes a photo it only half copied. Anything that failed
-  stays on the phone, along with the zip. A copy that failed its check is
+  stays on the phone, along with the zip; that zip never counts as the copy,
+  since it is on the same phone. A copy that failed its check is
   removed from the drive, so it can't pass for a backup.
 - A photo, video or document changed after it was copied (edited, cropped,
   even favorited) is kept, since its copy is no longer current. So are

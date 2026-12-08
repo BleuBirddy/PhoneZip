@@ -12,6 +12,11 @@ import ZIPFoundation
 /// removed, then the next part starts. A library bigger than the phone's free
 /// space goes out that way, and all parts land in one folder on the drive.
 ///
+/// "Create Zip Only" keeps one zip on the phone. When that can't fit, it can
+/// go in batches instead: zips as big as the free space allows, pausing before
+/// each next one so the last can be moved off the phone. Progress is saved
+/// after every part, so a run can carry on if the app is closed.
+///
 /// The zip is built one file at a time: copy a photo to a temp file, add it,
 /// delete the temp file. Peak extra space is the zip itself plus one item,
 /// never a second full copy of the library.
@@ -47,11 +52,72 @@ final class Exporter: ObservableObject {
         /// has decided about deleting (the copies are checked again then).
         var driveAccess: PickedFolder?
         /// Files whose drive copy failed but that sit, checked, in a zip that
-        /// stayed on this iPhone: path → that zip. They count as copied.
+        /// stayed on this iPhone: path → that zip. They don't count as copied
+        /// for deleting: that zip is on the same phone as the original.
         var keptInZips: [String: URL] = [:]
 
-        /// Everything with a checked copy, on the drive or in a kept zip.
-        var safe: Set<String> { verified.union(keptInZips.keys) }
+        /// The line at the top of the result when not everything made it, or
+        /// nil when it all did (photos left in iCloud by choice aside).
+        var warning: String? {
+            stopped ?? (failed.isEmpty && skipped == 0 ? nil : "Finished, but not everything was copied")
+        }
+    }
+
+    /// What one zip of everything would need, worked out before starting.
+    struct SpaceEstimate: Equatable {
+        /// What is expected to end up in zips. Unknown sizes count as 0.
+        let bytes: Int64
+        /// The biggest file as it is now. While it is added, it sits on the
+        /// phone beside the zip.
+        let largest: Int64
+        /// The most room any one file needs: itself, plus its place in the zip
+        /// (so twice its size, or less when Save Space shrinks it).
+        let peak: Int64
+        let peakName: String
+        /// What the export may use: free space minus the margin.
+        let free: Int64
+        /// How many zips filling that space would take.
+        let batches: Int
+
+        var needed: Int64 { bytes + largest }
+        var fits: Bool { needed <= free }
+        var canBatch: Bool { peak <= free }
+    }
+
+    /// The answer to "this won't fit in one zip".
+    enum SpaceChoice {
+        case batches
+        case drive(PickedFolder)
+        case cancel
+    }
+
+    /// Between two batches: the zip just made waits to be moved off.
+    struct BatchPause {
+        let part: Int
+        let zip: URL
+        let bytes: Int64
+        /// Files in this zip that didn't read back correctly.
+        let damaged: Int
+        /// Free space the next file needs.
+        let needed: Int64
+        /// The zip is no longer where it was made (moved out in Files).
+        var zipGone = false
+        /// Continue was tried and there still wasn't room.
+        var noRoom = false
+    }
+
+    /// What a run of batches made.
+    struct BatchSummary {
+        var zips: [URL] = []
+        var bytes: Int64 = 0
+        var skipped = 0
+        var inICloud = 0
+        var damaged = 0
+        /// Files never reached because it ended early.
+        var notZipped = 0
+        var stopped: String?
+        /// Name of the list in Documents of what was left out, if one was saved.
+        var report: String?
     }
 
     enum State {
@@ -70,6 +136,10 @@ final class Exporter: ObservableObject {
         /// Everything on the phone is done; some photos are only in iCloud.
         /// Waits for the user to say whether to download them.
         case askingICloud(photos: Int)
+        /// One zip of everything won't fit. Waits for the user to choose.
+        case askingSpace(SpaceEstimate)
+        case batchReady(BatchPause)
+        case batched(BatchSummary)
     }
 
     @Published private(set) var state: State = .idle
@@ -78,23 +148,31 @@ final class Exporter: ObservableObject {
     @Published var notice: String?
     /// True while photos the user agreed to download come in from iCloud.
     @Published private(set) var fromICloud = false
+    /// True while zips that stay on the phone are made in batches.
+    @Published private(set) var batching = false
+    /// Batches that were cut off (the app closed, or something failed).
+    @Published private(set) var unfinished = BatchProgress.load()
     private var task: Task<Void, Never>?
     private var iCloudAnswer: CheckedContinuation<Bool, Never>?
+    private var spaceAnswer: CheckedContinuation<SpaceChoice, Never>?
+    private var batchAnswer: CheckedContinuation<Bool, Never>?
 
     init() {
         // If iOS ended the app mid-export, the file being staged is still
         // there, and it can be gigabytes.
         try? FileManager.default.removeItem(at: Self.stagingFolder)
+        Self.removeHalfBuiltZip()
     }
 
     var isBusy: Bool {
         switch state {
-        case .preparing, .running, .checking, .moving, .deleting, .askingICloud: true
+        case .preparing, .running, .checking, .moving, .deleting, .askingICloud, .askingSpace, .batchReady: true
         default: false
         }
     }
 
-    /// Builds one zip of everything and leaves it on the phone.
+    /// Builds one zip of everything and leaves it on the phone. If that can't
+    /// fit, asks first: batches, the drive instead, or not at all.
     func start(photos: Bool, videos: Bool, folders: [PickedFolder], saver: SpaceSaver?) {
         begin()
         task = Task.detached(priority: .userInitiated) { [weak self] in
@@ -103,6 +181,35 @@ final class Exporter: ObservableObject {
             do {
                 let items = Self.items(photos: photos, videos: videos, saver: saver, folders: folders)
                 try Task.checkCancellation()
+                // Say so now, not an hour in, when it can't all fit. Nothing is
+                // staged yet, so another export can take over from here.
+                let space = Self.estimate(items, free: Self.freeBytes() - Self.minimumFreeBytes)
+                if !space.fits {
+                    guard space.canBatch else {
+                        if space.peak == 0 { throw PhoneFull() }
+                        throw FileTooBig(file: space.peakName, needed: space.peak, free: space.free)
+                    }
+                    switch await self?.askAboutSpace(space) ?? .cancel {
+                    case .batches:
+                        guard let exporter = self else { return }
+                        // Replaces any earlier unfinished run.
+                        BatchProgress.forget()
+                        let ended = await Self.zipInBatches(items, progress: BatchProgress(
+                            name: Self.exportName(for: items), photos: photos, videos: videos,
+                            keepOriginalVideos: saver?.keepOriginalVideos, folders: Self.bookmarks(folders),
+                            limitedPhotoAccess: PhotoSource.status == .limited), saving: folders, for: exporter)
+                        await exporter.end(ended)
+                        return
+                    case .drive(let drive):
+                        // Leaves without calling `end`, which would overwrite
+                        // the state of the export it just started.
+                        await self?.exportToDrive(photos: photos, videos: videos, folders: folders,
+                                                  saver: saver, drive: drive)
+                        return
+                    case .cancel:
+                        throw CancellationError()
+                    }
+                }
                 let staging = try Self.makeStaging()
                 defer { try? FileManager.default.removeItem(at: staging) }
                 zip = Self.newZipURL(Self.exportName(for: items))
@@ -195,7 +302,7 @@ final class Exporter: ObservableObject {
                         let number = summary!.parts + 1
                         let part = try await Self.buildZip(
                             list, from: next, carrying: carried, to: Self.newZipURL("\(name) part \(number)"),
-                            appending: false, staging: staging, batchSize: Self.batchSize
+                            appending: false, staging: staging, batchSize: Self.batchSize, maxBytes: Self.partBytes
                         ) { done, current in
                             Task { @MainActor in self?.show(.running(part: number, done: done, total: list.count, current: current)) }
                         }
@@ -204,8 +311,9 @@ final class Exporter: ObservableObject {
                         held += part.held
                         summary!.manifest.merge(part.manifest)
 
-                        // Check the zip itself first: if the drive won't take
-                        // the files, a checked zip left on the phone still counts.
+                        // Check the zip itself first, so that if the drive
+                        // won't take the files, what a zip left on the phone
+                        // holds is known to be good.
                         let inZip: Set<String>
                         do {
                             inZip = try DriveTransfer.verifyZip(part.zip) { done, total, current in
@@ -226,7 +334,7 @@ final class Exporter: ObservableObject {
                                 Task { @MainActor in self?.show(.moving(part: number, done: done, total: total, current: current)) }
                             }
                         } catch {
-                            // The part's zip stays on the phone; its checked files count.
+                            // The part's zip stays on the phone, with its checked files.
                             if FileManager.default.fileExists(atPath: part.zip.path) { keepZip(except: []) }
                             summary!.parts = number
                             throw error
@@ -289,6 +397,59 @@ final class Exporter: ObservableObject {
         }
     }
 
+    /// Carries on an unfinished run of batches with whatever isn't in a zip yet.
+    func resumeBatches() {
+        guard let progress = unfinished else { return }
+        begin()
+        task = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let exporter = self else { return }
+            let outcome: State
+            do {
+                // Without access the library lists as empty, which would pass
+                // for "everything is done".
+                if progress.photos || progress.videos {
+                    let status = PhotoSource.status
+                    guard status == .authorized || (status == .limited && progress.limitedPhotoAccess) else {
+                        throw CannotResume(reason: "PhoneZip no longer has the same access to your photos. Allow it in Settings, then continue.")
+                    }
+                }
+                let folders = try progress.folders.map { data -> PickedFolder in
+                    var stale = false
+                    guard let url = try? URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale) else {
+                        throw CannotResume(reason: "PhoneZip can no longer reach one of the folders. Plug it back in or download it, or forget these batches and start again.")
+                    }
+                    let folder = PickedFolder(url: url)
+                    guard (try? url.checkResourceIsReachable()) == true else {
+                        throw CannotResume(reason: "PhoneZip can no longer reach the folder \(folder.name). Make it available again, or forget these batches and start again.")
+                    }
+                    return folder
+                }
+                let saver = progress.keepOriginalVideos.map { SpaceSaver(keepOriginalVideos: $0) }
+                let items = Self.items(photos: progress.photos, videos: progress.videos, saver: saver, folders: folders)
+                    .filter { !progress.done.contains($0.resumeKey()) }
+                try Task.checkCancellation()
+                // The last part may still be here; deleting it makes room too.
+                let last = progress.zips.last.map { Self.fileSize(Self.documents.appendingPathComponent($0)) } ?? 0
+                let space = Self.estimate(items, free: Self.freeBytes() - Self.minimumFreeBytes + last)
+                if !items.isEmpty && !space.canBatch {
+                    throw FileTooBig(file: space.peakName, needed: space.peak, free: space.free)
+                }
+                outcome = await Self.zipInBatches(items, progress: progress, saving: folders, for: exporter)
+            } catch is CancellationError {
+                outcome = .idle
+            } catch {
+                outcome = .failed(error.localizedDescription)
+            }
+            await exporter.end(outcome)
+        }
+    }
+
+    /// Drops the unfinished run. Finished zips stay where they are.
+    func forgetBatches() {
+        BatchProgress.forget()
+        unfinished = nil
+    }
+
     /// Unzips a finished single zip onto the drive and checks every file.
     /// `drive` is held until the copy ends so its access stays open.
     func move(_ result: Result, to drive: PickedFolder) {
@@ -327,8 +488,8 @@ final class Exporter: ObservableObject {
     func deleteOriginals(_ summary: DriveSummary) {
         state = .deleting
         task = Task { [weak self] in
-            let report = await DriveTransfer.deleteOriginals(summary.manifest, verified: summary.safe,
-                                                             on: summary.folder, inZips: summary.keptInZips)
+            let report = await DriveTransfer.deleteOriginals(summary.manifest, verified: summary.verified,
+                                                             on: summary.folder)
             self?.state = .cleaned(report)
         }
     }
@@ -347,6 +508,47 @@ final class Exporter: ObservableObject {
     func cancel() {
         task?.cancel()
         answerICloud(false)
+        answerSpace(.cancel)
+        stopBatches()
+    }
+
+    /// The user's answer to "this won't fit in one zip".
+    func answerSpace(_ choice: SpaceChoice) {
+        guard let answer = spaceAnswer else { return }
+        spaceAnswer = nil
+        state = .preparing
+        answer.resume(returning: choice)
+    }
+
+    /// Goes on to the next batch, if there is room for its first file;
+    /// otherwise stays paused and says so.
+    func continueBatches(deletingZip: Bool) {
+        guard case .batchReady(var pause) = state, let answer = batchAnswer else { return }
+        if deletingZip { try? FileManager.default.removeItem(at: pause.zip) }
+        pause.zipGone = !FileManager.default.fileExists(atPath: pause.zip.path)
+        if Self.freeBytes() - Self.minimumFreeBytes < pause.needed {
+            pause.noRoom = true
+            state = .batchReady(pause)
+            return
+        }
+        batchAnswer = nil
+        state = .preparing
+        answer.resume(returning: true)
+    }
+
+    /// "Stop Here": keeps the zips made so far.
+    func stopBatches() {
+        guard let answer = batchAnswer else { return }
+        batchAnswer = nil
+        state = .preparing
+        answer.resume(returning: false)
+    }
+
+    /// The zip may have been moved out in Files while the app was away.
+    func recheckBatchZip() {
+        guard case .batchReady(var pause) = state else { return }
+        pause.zipGone = !FileManager.default.fileExists(atPath: pause.zip.path)
+        state = .batchReady(pause)
     }
 
     /// The user's answer to "Download N photos from iCloud?".
@@ -369,10 +571,35 @@ final class Exporter: ObservableObject {
         }
     }
 
-    /// Progress updates arrive a moment late; one must never cover the
+    private func askAboutSpace(_ estimate: SpaceEstimate) async -> SpaceChoice {
+        if Task.isCancelled { return .cancel }
+        return await withCheckedContinuation { continuation in
+            spaceAnswer = continuation
+            state = .askingSpace(estimate)
+        }
+    }
+
+    /// Waits for the last zip to be dealt with. False means stop.
+    private func pauseForBatch(_ pause: BatchPause) async -> Bool {
+        if Task.isCancelled { return false }
+        return await withCheckedContinuation { continuation in
+            batchAnswer = continuation
+            state = .batchReady(pause)
+            recheckBatchZip()
+        }
+    }
+
+    private func startBatching() {
+        batching = true
+    }
+
+    /// Progress updates arrive a moment late; one must never cover a
     /// question, or the result of a job that has already ended.
     private func show(_ progress: State) {
-        if case .askingICloud = state { return }
+        switch state {
+        case .askingICloud, .askingSpace, .batchReady: return
+        default: break
+        }
         guard isBusy else { return }
         state = progress
     }
@@ -384,6 +611,7 @@ final class Exporter: ObservableObject {
     private func begin() {
         state = .preparing
         fromICloud = false
+        batching = false
         // iOS suspends apps soon after they leave the screen, and auto-lock
         // counts. Keeping the screen awake is the simplest way to let a big
         // export finish; the UI tells the user to keep the app open.
@@ -392,7 +620,9 @@ final class Exporter: ObservableObject {
 
     private func end(_ outcome: State, notice: String? = nil) {
         UIApplication.shared.isIdleTimerDisabled = false
+        unfinished = BatchProgress.load()
         fromICloud = false
+        batching = false
         state = outcome
         self.notice = notice
     }
@@ -405,6 +635,217 @@ final class Exporter: ObservableObject {
     }
 
     nonisolated static let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+
+    // MARK: - Batches (off the main thread)
+
+    private struct StoppedHere: LocalizedError {
+        var errorDescription: String? { "Stopped before everything was zipped." }
+    }
+
+    private struct CannotResume: LocalizedError {
+        let reason: String
+        var errorDescription: String? { reason }
+    }
+
+    private nonisolated static func bookmarks(_ folders: [PickedFolder]) -> [Data] {
+        folders.compactMap { try? $0.url.bookmarkData() }
+    }
+
+    /// Removes the zip an interrupted run was still writing. It isn't complete,
+    /// but under Saved Zips it would look like any other.
+    private nonisolated static func removeHalfBuiltZip() {
+        guard var progress = BatchProgress.load(), let name = progress.building else { return }
+        try? FileManager.default.removeItem(at: documents.appendingPathComponent(name))
+        progress.building = nil
+        progress.save()
+    }
+
+    /// "Create Zip Only" when it doesn't fit: fills the free space with a zip,
+    /// waits for that zip to be dealt with, then goes on. Nothing is offered
+    /// for deletion afterwards, since the zips leave the phone.
+    private nonisolated static func zipInBatches(_ items: [ExportItem], progress: BatchProgress,
+                                                 saving folders: [PickedFolder], for exporter: Exporter) async -> State {
+        await exporter.startBatching()
+        var progress = progress
+        let name = progress.name
+        // A run whose folders couldn't all be bookmarked can't be continued
+        // faithfully, so it isn't saved.
+        let canSave = progress.folders.count == folders.count
+        var summary = BatchSummary()
+        summary.zips = progress.zips.map { documents.appendingPathComponent($0) }
+        summary.bytes = progress.bytes
+        var skipped: [String] = []
+        var damaged: [String] = []
+        var inICloud: [String] = []
+        // Held back as only in iCloud, and not yet settled.
+        var held: [ExportItem] = []
+        var notReached: [ExportItem] = []
+        var problem: String?
+        var cancelled = false
+        do {
+            let staging = try makeStaging()
+            defer { try? FileManager.default.removeItem(at: staging) }
+            // The finished zip still to be paused on before the next one.
+            var waiting: (zip: URL, bytes: Int64, damaged: Int)?
+            if let last = summary.zips.last, FileManager.default.fileExists(atPath: last.path) {
+                waiting = (last, fileSize(last), 0)
+            }
+
+            func zip(_ list: [ExportItem]) async throws {
+                var next = 0
+                var carried: Prepared?
+                defer { if next < list.count { notReached += list[next...] } }
+                while next < list.count {
+                    if let last = waiting {
+                        // A carried file is already copied; the next one
+                        // otherwise needs room for the copy and the zip.
+                        let size = list[next].expectedSizes
+                        let needed = carried.map { fileSize($0.url) } ?? size.source + size.zipped
+                        let goOn = await exporter.pauseForBatch(BatchPause(
+                            part: summary.zips.count, zip: last.zip, bytes: last.bytes,
+                            damaged: last.damaged, needed: needed))
+                        try Task.checkCancellation()
+                        if !goOn { throw StoppedHere() }
+                        waiting = nil
+                    }
+                    let number = summary.zips.count + 1
+                    let destination = newZipURL("\(name) part \(number)")
+                    if canSave {
+                        progress.building = destination.lastPathComponent
+                        progress.save()
+                    }
+                    let part = try await buildZip(
+                        list, from: next, carrying: carried, to: destination,
+                        appending: false, staging: staging, batchSize: .max, maxBytes: .max
+                    ) { done, current in
+                        Task { @MainActor in exporter.show(.running(part: number, done: done, total: list.count, current: current)) }
+                    }
+                    let paths = Array(part.manifest.assetPaths.values.joined()) + part.manifest.files.keys
+                    if paths.isEmpty {
+                        // Everything in it was held back or unreadable.
+                        try? FileManager.default.removeItem(at: part.zip)
+                    } else {
+                        let checked: Set<String>
+                        do {
+                            checked = try DriveTransfer.verifyZip(part.zip) { done, total, current in
+                                Task { @MainActor in exporter.show(.checking(part: number, done: done, total: total, current: current)) }
+                            }
+                        } catch {
+                            try? FileManager.default.removeItem(at: part.zip)
+                            throw error
+                        }
+                        let bad = paths.filter { !checked.contains($0) }
+                        let bytes = fileSize(part.zip)
+                        summary.zips.append(part.zip)
+                        summary.bytes += bytes
+                        damaged += bad
+                        waiting = (part.zip, bytes, bad.count)
+                        progress.zips.append(part.zip.lastPathComponent)
+                        progress.bytes += bytes
+                        progress.done.formUnion(part.added.filter { checked.contains($0.path) }.map(\.key))
+                    }
+                    progress.building = nil
+                    if canSave { progress.save() }
+                    skipped += part.skipped
+                    held += part.held
+                    next = part.next
+                    carried = part.carried
+                }
+            }
+
+            try await zip(items)
+            if !held.isEmpty {
+                let downloads = allowingICloud(held)
+                if await exporter.askAboutICloud(downloads) {
+                    held = []
+                    try await zip(downloads)
+                    skipped += held.map { "\($0.pathInZip): couldn't be downloaded from iCloud" }
+                } else {
+                    try Task.checkCancellation()
+                    inICloud = downloads.map(\.pathInZip)
+                }
+                held = []
+            }
+        } catch is CancellationError {
+            cancelled = true
+            problem = StoppedHere().localizedDescription
+        } catch is StoppedHere {
+            cancelled = true
+            problem = StoppedHere().localizedDescription
+        } catch {
+            problem = error.localizedDescription
+        }
+
+        // Finished, or stopped on purpose: nothing to carry on later. After a
+        // failure the saved progress stays, if any part got made.
+        if problem == nil || cancelled || summary.zips.isEmpty {
+            BatchProgress.forget()
+        } else if canSave {
+            progress.building = nil
+            progress.save()
+        }
+
+        if summary.zips.isEmpty, let problem {
+            return cancelled ? .idle : .failed(problem)
+        }
+        let left = (notReached + held).map(\.pathInZip)
+        summary.skipped = skipped.count
+        summary.inICloud = inICloud.count
+        summary.damaged = damaged.count
+        summary.notZipped = left.count
+        summary.stopped = problem
+
+        var report = skippedReport(skipped, inICloud: inICloud)
+        for (title, paths) in [("Didn't read back correctly from its zip:", damaged),
+                               ("Not zipped, because the export ended early:", left)] where !paths.isEmpty {
+            report += (report.isEmpty ? "" : "\n") + title + "\n\n" + paths.joined(separator: "\n") + "\n"
+        }
+        if !report.isEmpty {
+            let file = unusedURL("\(name) - Skipped files", "txt")
+            if (try? Data(report.utf8).write(to: file)) != nil { summary.report = file.lastPathComponent }
+        }
+        return .batched(summary)
+    }
+
+    // MARK: - Space
+
+    /// Walks the files in order, as the export will, starting a new batch
+    /// when the next one wouldn't fit beside what the zip already holds.
+    nonisolated static func estimate(_ items: [ExportItem], free: Int64) -> SpaceEstimate {
+        var bytes: Int64 = 0
+        var largest: Int64 = 0
+        var peak: Int64 = 0
+        var peakName = ""
+        var batches = 1
+        var inBatch: Int64 = 0
+        for item in items {
+            let size = item.expectedSizes
+            let room = size.source + size.zipped
+            bytes += size.zipped
+            largest = max(largest, size.source)
+            if room > peak { (peak, peakName) = (room, item.displayName) }
+            if inBatch > 0 && inBatch + room > free {
+                batches += 1
+                inBatch = 0
+            }
+            inBatch += size.zipped
+        }
+        // Not fitting as one zip means at least two, even when it's close.
+        if bytes + largest > free { batches = max(batches, 2) }
+        return SpaceEstimate(bytes: bytes, largest: largest, peak: peak, peakName: peakName,
+                             free: free, batches: batches)
+    }
+
+    /// A failed write with less than this left was a full disk.
+    nonisolated static let nearlyFullBytes: Int64 = 50_000_000
+
+    /// Whether a failure while adding a file to the zip was a full disk. The
+    /// error code normally says so. ZIPFoundation's own error doesn't, so as
+    /// a fallback a failed write counts when the disk is all but full; with
+    /// more room than that, something else went wrong.
+    nonisolated static func ranOutOfSpace(isSpaceError: Bool, code: Int32, writeFailed: Bool, free: Int64) -> Bool {
+        isSpaceError || code == ENOSPC || (writeFailed && free < nearlyFullBytes)
+    }
 
     // MARK: - Building a zip (off the main thread)
 
@@ -420,6 +861,27 @@ final class Exporter: ObservableObject {
         }
     }
 
+    private nonisolated static let recentlyDeletedHint =
+        "Photos you deleted stay in Recently Deleted, still using space, until you empty it."
+
+    struct RanOutWhileAdding: LocalizedError {
+        let file: String
+        var errorDescription: String? {
+            "Your iPhone ran out of space while adding \(file) to the zip. That zip was removed; nothing was deleted from your iPhone. Free up some space and try again. \(recentlyDeletedHint)"
+        }
+    }
+
+    struct FileTooBig: LocalizedError {
+        let file: String
+        let needed: Int64
+        let free: Int64
+        var errorDescription: String? {
+            let need = ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)
+            let have = ByteCountFormatter.string(fromByteCount: max(free, 0), countStyle: .file)
+            return "\(file) needs about \(need) free to be zipped (it is copied, then added to the zip), and this iPhone has about \(have) to spare. Nothing was deleted from your iPhone. Free up some space and try again. \(recentlyDeletedHint)"
+        }
+    }
+
     struct ZipDamaged: LocalizedError {
         let file: String
         let reason: String
@@ -429,7 +891,7 @@ final class Exporter: ObservableObject {
     }
 
     /// Stop before iOS itself runs dry; a full disk makes the whole phone misbehave.
-    private nonisolated static let minimumFreeBytes: Int64 = 500_000_000
+    nonisolated static let minimumFreeBytes: Int64 = 500_000_000
 
     /// Items per part when copying to a drive. A photo counts once, however
     /// many files it has.
@@ -468,6 +930,8 @@ final class Exporter: ObservableObject {
         let skipped: [String]
         /// Photo files only in iCloud, held back for the user to decide on.
         let held: [ExportItem]
+        /// What went into this zip: its resume key and its path.
+        let added: [(key: String, path: String)]
     }
 
     /// An item fetched (and in Save Space mode re-encoded) to a local file,
@@ -542,13 +1006,17 @@ final class Exporter: ObservableObject {
     /// Never reuses a name: two exports in the same minute must not replace
     /// an earlier zip that may not have been copied off yet.
     private nonisolated static func newZipURL(_ base: String) -> URL {
-        var zipURL = documents.appendingPathComponent("\(base).zip")
+        unusedURL(base, "zip")
+    }
+
+    private nonisolated static func unusedURL(_ base: String, _ ext: String) -> URL {
+        var url = documents.appendingPathComponent("\(base).\(ext)")
         var n = 2
-        while FileManager.default.fileExists(atPath: zipURL.path) {
-            zipURL = documents.appendingPathComponent("\(base) (\(n)).zip")
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = documents.appendingPathComponent("\(base) (\(n)).\(ext)")
             n += 1
         }
-        return zipURL
+        return url
     }
 
     private nonisolated static let stagingFolder =
@@ -563,15 +1031,16 @@ final class Exporter: ObservableObject {
 
     /// Fills one zip, starting at `items[start]`. Without a `batchSize` the zip
     /// stays on the phone, so it takes everything or fails with OutOfSpace.
-    /// With one, it stops after that many items, or earlier when the phone
-    /// runs low on space, and the caller moves it off before the next part.
+    /// With one, it stops after that many items or `maxBytes`, or earlier when
+    /// the phone runs low on space, and the caller moves it off before the
+    /// next part.
     ///
     /// Every item is fetched to a local temp file first and checked for room
     /// before it goes in. ZIPFoundation leaves a zip damaged when an entry
     /// fails halfway, so an entry is only started once it can't fail.
     private nonisolated static func buildZip(
         _ items: [ExportItem], from start: Int, carrying carried: Prepared?, to zipURL: URL, appending: Bool,
-        staging: URL, batchSize: Int?, progress: @escaping (Int, String) -> Void
+        staging: URL, batchSize: Int?, maxBytes: Int64 = .max, progress: @escaping (Int, String) -> Void
     ) async throws -> Part {
         let inParts = batchSize != nil
         // Anything left half-written is junk, so every failure path removes it.
@@ -581,6 +1050,7 @@ final class Exporter: ObservableObject {
         let archive = try Archive(url: zipURL, accessMode: appending ? .update : .create)
         var skipped: [String] = []
         var held: [ExportItem] = []
+        var added: [(key: String, path: String)] = []
         var manifest = ExportManifest()
         var units = Set<String>()
         var hasEntries = false
@@ -598,7 +1068,7 @@ final class Exporter: ObservableObject {
             try Task.checkCancellation()
             let item = items[index]
             if let batchSize, !units.contains(item.unit),
-               units.count >= batchSize || bytesInPart >= partBytes { break }
+               units.count >= batchSize || bytesInPart >= maxBytes { break }
             units.insert(item.unit)
             progress(index, item.displayName)
 
@@ -664,6 +1134,8 @@ final class Exporter: ObservableObject {
 
             // 3. Into the zip. Photos and videos are already compressed;
             // deflating them again costs minutes and saves almost nothing.
+            // Cleared so a code left over from earlier can't be read below.
+            errno = 0
             do {
                 switch item {
                 case .photoResource(let photo):
@@ -677,10 +1149,16 @@ final class Exporter: ObservableObject {
                     manifest.fileDates[pathInZip] = prepared.changed
                 }
             } catch {
+                // Read first: any later call can replace it.
+                let code = errno
+                let full = ranOutOfSpace(isSpaceError: isOutOfSpace(error), code: code,
+                                         writeFailed: (error as? Data.DataError) == .unwritableFile,
+                                         free: freeBytes())
                 try? FileManager.default.removeItem(at: temp)
-                if isOutOfSpace(error) { throw inParts ? PhoneFull() : OutOfSpace() }
+                if full { throw RanOutWhileAdding(file: item.displayName) }
                 throw ZipDamaged(file: item.displayName, reason: error.localizedDescription)
             }
+            if inParts { added.append((item.resumeKey(copied: prepared.changed), prepared.pathInZip)) }
             bytesInPart += fileSize(temp)
             try? FileManager.default.removeItem(at: temp)
             hasEntries = true
@@ -689,7 +1167,7 @@ final class Exporter: ObservableObject {
 
         progress(index, "")
         succeeded = true
-        return Part(zip: zipURL, next: index, carried: carriedOut, manifest: manifest, skipped: skipped, held: held)
+        return Part(zip: zipURL, next: index, carried: carriedOut, manifest: manifest, skipped: skipped, held: held, added: added)
     }
 
     /// Adds "Skipped files.txt" to a finished zip that stays on the phone.
@@ -758,7 +1236,7 @@ final class Exporter: ObservableObject {
         Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
-    private nonisolated static func freeBytes() -> Int64 {
+    nonisolated static func freeBytes() -> Int64 {
         #if DEBUG
         // For testing the space limit: -PZFreeLimit <n> on launch makes the
         // phone look like it has n bytes to spare, minus what PhoneZip holds
@@ -771,8 +1249,14 @@ final class Exporter: ObservableObject {
             return minimumFreeBytes + limit - held
         }
         #endif
-        let values = try? documents.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage ?? .max
+        // Real free space. The "important usage" figure also counts caches iOS
+        // hasn't cleared yet, so a write could fail just after it said there
+        // was room. A URL also remembers what it last read (off the main
+        // thread, for good), so that is cleared first.
+        var folder = documents
+        folder.removeAllCachedResourceValues()
+        let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        return values?.volumeAvailableCapacity.map { Int64($0) } ?? .max
     }
 
     nonisolated static func isOutOfSpace(_ error: Error) -> Bool {

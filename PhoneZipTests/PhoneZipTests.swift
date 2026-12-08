@@ -343,7 +343,486 @@ final class PhoneZipTests: XCTestCase {
         XCTAssertEqual(CGImageSourceGetType(image) as String?, UTType.heic.identifier)
     }
 
+    // MARK: Space for a zip kept on the phone
+
+    func testEstimateAddsUpTheFilesInAPickedFolder() throws {
+        let folder = try pickedFolder(["big.bin": 300_000, "sub/mid.bin": 200_000, "small.bin": 100_000])
+        var paths = ZipPathAllocator()
+        let items = FolderSource.items(in: [folder], paths: &paths)
+
+        let roomy = Exporter.estimate(items, free: 900_000)
+        XCTAssertEqual(roomy.bytes, 600_000)
+        XCTAssertEqual(roomy.largest, 300_000)
+        XCTAssertEqual(roomy.peak, 600_000)
+        XCTAssertEqual(roomy.peakName, "big.bin")
+        // Everything, plus the biggest file a second time.
+        XCTAssertEqual(roomy.needed, 900_000)
+        XCTAssertTrue(roomy.fits)
+
+        let tight = Exporter.estimate(items, free: 899_999)
+        XCTAssertFalse(tight.fits)
+        XCTAssertTrue(tight.canBatch)
+        XCTAssertEqual(tight.batches, 2)
+        XCTAssertTrue(Exporter.estimate(items, free: 600_000).canBatch)
+        XCTAssertFalse(Exporter.estimate(items, free: 599_999).canBatch)
+    }
+
+    func testWhatCountsAsRunningOutOfSpace() {
+        let margin = Exporter.minimumFreeBytes
+        func full(spaceError: Bool = false, code: Int32 = 0, writeFailed: Bool = false, free: Int64) -> Bool {
+            Exporter.ranOutOfSpace(isSpaceError: spaceError, code: code, writeFailed: writeFailed, free: free)
+        }
+        let plenty = margin + 1_000_000
+        XCTAssertTrue(full(spaceError: true, free: plenty))
+        XCTAssertTrue(full(code: ENOSPC, free: plenty))
+        // A write that failed without saying why: full only if all but nothing is left.
+        XCTAssertTrue(full(writeFailed: true, free: Exporter.nearlyFullBytes - 1))
+        XCTAssertFalse(full(writeFailed: true, free: Exporter.nearlyFullBytes))
+        // Tight, but with room to spare: that write failed for another reason.
+        XCTAssertFalse(full(code: EIO, writeFailed: true, free: margin))
+        // Short of room, but something else went wrong.
+        XCTAssertFalse(full(code: EIO, free: 0))
+    }
+
+    func testOutOfSpaceMessageNamesTheFileAndSaysNothingWasDeleted() {
+        XCTAssertEqual(Exporter.RanOutWhileAdding(file: "IMG_4690.MOV").localizedDescription,
+            "Your iPhone ran out of space while adding IMG_4690.MOV to the zip. That zip was removed; nothing was deleted from your iPhone. Free up some space and try again. Photos you deleted stay in Recently Deleted, still using space, until you empty it.")
+    }
+
+    /// A URL keeps the values it has read, and off the main thread nothing
+    /// clears them: free space would never change during an export.
+    func testFreeSpaceIsReadAgainEachTime() async throws {
+        let big = temp.appendingPathComponent("big.bin")
+        let (before, after) = try await Task.detached { () -> (Int64, Int64) in
+            let before = Exporter.freeBytes()
+            FileManager.default.createFile(atPath: big.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: big)
+            var chunk = Data(count: 10_000_000)
+            for _ in 0..<30 {
+                chunk.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+                try handle.write(contentsOf: chunk)
+            }
+            try handle.synchronize()
+            try handle.close()
+            return (before, Exporter.freeBytes())
+        }.value
+        XCTAssertGreaterThan(before - after, 150_000_000)
+    }
+
+    /// Needs photo access, or it is skipped. In the simulator:
+    /// xcrun simctl privacy booted grant photos dev.jey.phonezip
+    func testReportedPhotoSizeIsTheSizeOfTheFile() async throws {
+        try XCTSkipUnless(PhotoSource.status == .authorized, "no photo access")
+        var paths = ZipPathAllocator()
+        let photos = PhotoSource.items(photos: true, videos: true, saver: nil, paths: &paths)
+        try XCTSkipIf(photos.isEmpty, "no photos")
+        for photo in photos.prefix(10) {
+            let file = temp.appendingPathComponent(UUID().uuidString)
+            try await PhotoSource.write(photo, to: file)
+            XCTAssertEqual(PhotoSource.reportedSize(photo.resource), size(of: file), photo.pathInZip)
+        }
+    }
+
+    // MARK: Batches
+
+    @MainActor
+    func testBatchesPauseBetweenZipsAndEveryFileEndsUpInOne() async throws {
+        let names = ["a.bin", "b.bin", "c.bin"]
+        let folder = try pickedFolder(Dictionary(uniqueKeysWithValues: names.map { ($0, 100_000) }))
+        // Room for one file twice, but not for a second one beside it.
+        try pretendFreeSpace(250_000)
+        let exporter = Exporter()
+
+        exporter.start(photos: false, videos: false, folders: [folder], saver: nil)
+        let space = try await wait(for: exporter) { if case .askingSpace(let s) = $0 { s } else { nil } }
+        XCTAssertEqual(space.bytes, 300_000)
+        XCTAssertEqual(space.free, 250_000)
+        // One file per zip here, and the count says so.
+        XCTAssertEqual(space.batches, 3)
+        exporter.answerSpace(.batches)
+
+        var unzipped: [String: Data] = [:]
+        var total: Int64 = 0
+        for part in 1...2 {
+            let pause = try await waitForPause(exporter, part: part)
+            XCTAssertTrue(exporter.batching)
+            XCTAssertTrue(exporter.isBusy)
+            XCTAssertFalse(pause.zipGone)
+            XCTAssertFalse(pause.noRoom)
+            XCTAssertEqual(pause.damaged, 0)
+            XCTAssertEqual(pause.bytes, size(of: pause.zip))
+            total += pause.bytes
+            unzipped.merge(try contents(of: pause.zip)) { first, _ in first }
+
+            // With the zip still there, there is no room to go on.
+            exporter.continueBatches(deletingZip: false)
+            let stuck = try await waitForPause(exporter, part: part)
+            XCTAssertTrue(stuck.noRoom)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: pause.zip.path))
+
+            if part == 1 {
+                exporter.continueBatches(deletingZip: true)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: pause.zip.path))
+            } else {
+                // Moved out in Files instead: noticed on return.
+                try FileManager.default.moveItem(at: pause.zip, to: temp.appendingPathComponent("moved.zip"))
+                exporter.recheckBatchZip()
+                let gone = try await waitForPause(exporter, part: part)
+                XCTAssertTrue(gone.zipGone)
+                exporter.continueBatches(deletingZip: false)
+            }
+        }
+
+        let summary = try await wait(for: exporter) { if case .batched(let s) = $0 { s } else { nil } }
+        XCTAssertNil(summary.stopped)
+        XCTAssertEqual(summary.zips.count, 3)
+        XCTAssertEqual([summary.skipped, summary.damaged, summary.notZipped, summary.inICloud], [0, 0, 0, 0])
+        XCTAssertNil(summary.report)
+        let last = try XCTUnwrap(summary.zips.last)
+        XCTAssertEqual(summary.bytes, total + size(of: last))
+        unzipped.merge(try contents(of: last)) { first, _ in first }
+        XCTAssertEqual(unzipped.count, 3)
+        for name in names {
+            let original = try Data(contentsOf: folder.url.appendingPathComponent(name))
+            XCTAssertEqual(unzipped[name], original, name)
+            // The originals are never touched.
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.url.appendingPathComponent(name).path))
+        }
+        XCTAssertFalse(exporter.isBusy)
+        XCTAssertFalse(exporter.batching)
+        XCTAssertNil(exporter.unfinished)
+        XCTAssertNil(BatchProgress.load())
+    }
+
+    @MainActor
+    func testStopHereKeepsThePartsMadeAndListsTheRest() async throws {
+        let folder = try pickedFolder(["a.bin": 100_000, "b.bin": 100_000, "c.bin": 100_000])
+        try pretendFreeSpace(250_000)
+        let exporter = Exporter()
+        exporter.start(photos: false, videos: false, folders: [folder], saver: nil)
+        _ = try await wait(for: exporter) { if case .askingSpace(let s) = $0 { s } else { nil } }
+        exporter.answerSpace(.batches)
+        let pause = try await waitForPause(exporter, part: 1)
+
+        exporter.stopBatches()
+
+        let summary = try await wait(for: exporter) { if case .batched(let s) = $0 { s } else { nil } }
+        XCTAssertEqual(summary.stopped, "Stopped before everything was zipped.")
+        XCTAssertEqual(summary.zips, [pause.zip])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pause.zip.path))
+        XCTAssertEqual(summary.notZipped, 2)
+        let report = try String(contentsOf: Exporter.documents.appendingPathComponent(try XCTUnwrap(summary.report)),
+                                encoding: .utf8)
+        XCTAssertTrue(report.contains("Not zipped"))
+        XCTAssertEqual(report.components(separatedBy: ".bin").count - 1, 2, report)
+    }
+
+    @MainActor
+    func testCancellingAtTheWarningMakesNothing() async throws {
+        let folder = try pickedFolder(["a.bin": 100_000, "b.bin": 100_000, "c.bin": 100_000])
+        try pretendFreeSpace(250_000)
+        let before = try documentsNames()
+        let exporter = Exporter()
+        exporter.start(photos: false, videos: false, folders: [folder], saver: nil)
+        _ = try await wait(for: exporter) { if case .askingSpace(let s) = $0 { s } else { nil } }
+
+        exporter.answerSpace(.cancel)
+
+        _ = try await wait(for: exporter) { if case .idle = $0 { true } else { nil } }
+        XCTAssertEqual(try documentsNames(), before)
+    }
+
+    @MainActor
+    func testCopyToDriveInsteadTakesOverFromTheZip() async throws {
+        let folder = try pickedFolder(["a.bin": 100_000, "b.bin": 100_000, "c.bin": 100_000])
+        let drive = temp.appendingPathComponent("drive")
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        try pretendFreeSpace(250_000)
+        let exporter = Exporter()
+        exporter.start(photos: false, videos: false, folders: [folder], saver: nil)
+        _ = try await wait(for: exporter) { if case .askingSpace(let s) = $0 { s } else { nil } }
+
+        exporter.answerSpace(.drive(PickedFolder(url: drive)))
+
+        let summary = try await wait(for: exporter) { if case .moved(let s) = $0 { s } else { nil } }
+        XCTAssertNil(summary.stopped)
+        XCTAssertEqual(summary.verified.count, 3)
+        XCTAssertTrue(summary.failed.isEmpty, "\(summary.failed)")
+        // The zip task that handed over must not come back and change this.
+        try await Task.sleep(nanoseconds: 300_000_000)
+        guard case .moved = exporter.state else { return XCTFail("\(exporter.state)") }
+    }
+
+    @MainActor
+    func testAFileThatCannotFitTwiceIsNamed() async throws {
+        let folder = try pickedFolder(["huge.bin": 200_000])
+        try pretendFreeSpace(250_000)
+        let exporter = Exporter()
+        exporter.start(photos: false, videos: false, folders: [folder], saver: nil)
+
+        let message = try await wait(for: exporter) { if case .failed(let m) = $0 { m } else { nil } }
+        XCTAssertTrue(message.hasPrefix("huge.bin needs about 400 KB free"), message)
+    }
+
+    /// Uses PZFakeICloud, which makes some photos act as if they were only in
+    /// iCloud. Needs photo access, or it is skipped.
+    @MainActor
+    func testICloudPhotosAreAskedAboutAfterTheBatchesThenBatchedToo() async throws {
+        try XCTSkipUnless(PhotoSource.status == .authorized, "no photo access")
+        var paths = ZipPathAllocator()
+        let items = PhotoSource.items(photos: true, videos: true, saver: nil, paths: &paths).map(ExportItem.photoResource)
+        let largest = Exporter.estimate(items, free: 0).largest
+        UserDefaults.standard.set(true, forKey: "PZFakeICloud")
+        addTeardownBlock { UserDefaults.standard.removeObject(forKey: "PZFakeICloud") }
+        try pretendFreeSpace(largest * 2 + 100_000)
+        let exporter = Exporter()
+        exporter.start(photos: true, videos: true, folders: [], saver: nil)
+        _ = try await wait(for: exporter) { if case .askingSpace(let s) = $0 { s } else { nil } }
+        exporter.answerSpace(.batches)
+
+        var zipped = Set<String>()
+        var asked = false
+        var summary: Exporter.BatchSummary?
+        while summary == nil {
+            let state = try await wait(for: exporter) { state -> Exporter.State? in
+                switch state {
+                case .batchReady, .askingICloud, .batched, .failed, .idle: state
+                default: nil
+                }
+            }
+            switch state {
+            case .batchReady(let pause):
+                XCTAssertFalse(pause.noRoom)
+                if pause.noRoom { return exporter.cancel() }
+                zipped.formUnion(try DriveTransfer.verifyZip(pause.zip) { _, _, _ in })
+                exporter.continueBatches(deletingZip: true)
+            case .askingICloud:
+                asked = true
+                exporter.answerICloud(true)
+            case .batched(let done):
+                summary = done
+            default:
+                return XCTFail("\(state)")
+            }
+        }
+        try XCTSkipUnless(asked, "PZFakeICloud picked none of these photos")
+        let done = try XCTUnwrap(summary)
+        zipped.formUnion(try DriveTransfer.verifyZip(try XCTUnwrap(done.zips.last)) { _, _, _ in })
+        XCTAssertNil(done.stopped)
+        XCTAssertEqual([done.skipped, done.damaged, done.notZipped, done.inICloud], [0, 0, 0, 0])
+        XCTAssertEqual(zipped, Set(items.map(\.pathInZip)))
+    }
+
+    // MARK: Save Space estimate
+
+    func testShrinkingEstimatesAreSmallerButNeverBiggerThanTheFile() {
+        XCTAssertEqual(Shrinker.expectedSize(.photo, of: 1_000_000, seconds: 0), 700_000)
+        // A minute of video, however big it is now.
+        XCTAssertEqual(Shrinker.expectedSize(.video, of: 400_000_000, seconds: 60), 120_000_000)
+        XCTAssertEqual(Shrinker.expectedSize(.video, of: 10_000_000, seconds: 60), 10_000_000)
+        // No length known: assume nothing is saved.
+        XCTAssertEqual(Shrinker.expectedSize(.video, of: 3_000_000, seconds: 0), 3_000_000)
+    }
+
+    /// Needs photo access and a video in the library, or it is skipped.
+    func testSaveSpaceEstimateCoversWhatShrinkingReallyMakes() async throws {
+        try XCTSkipUnless(PhotoSource.status == .authorized, "no photo access")
+        var paths = ZipPathAllocator()
+        let videos = PhotoSource.items(photos: false, videos: true, saver: SpaceSaver(keepOriginalVideos: false),
+                                       paths: &paths)
+        try XCTSkipIf(videos.isEmpty, "no videos")
+        for video in videos.prefix(3) {
+            let source = temp.appendingPathComponent(UUID().uuidString + ".mov")
+            let small = temp.appendingPathComponent(UUID().uuidString + ".mov")
+            try await PhotoSource.write(video, to: source)
+            XCTAssertEqual(PhotoSource.reportedSize(video.resource), size(of: source))
+            try await Shrinker.shrinkVideo(source, to: small, fileType: .mov)
+            let sizes = ExportItem.photoResource(video).expectedSizes
+            XCTAssertLessThan(sizes.zipped, sizes.source)
+            XCTAssertLessThanOrEqual(size(of: small), sizes.zipped,
+                                     "\(video.seconds) s, \(sizes.source) bytes before")
+        }
+    }
+
+    // MARK: Carrying on after the app was closed
+
+    @MainActor
+    func testBatchesCarryOnAfterTheAppIsClosedWithoutRepeatingAnything() async throws {
+        let names = ["a.bin", "b.bin", "c.bin"]
+        let folder = try pickedFolder(Dictionary(uniqueKeysWithValues: names.map { ($0, 100_000) }))
+        try pretendFreeSpace(250_000)
+        let first = Exporter()
+        first.start(photos: false, videos: false, folders: [folder], saver: nil)
+        _ = try await wait(for: first) { if case .askingSpace(let s) = $0 { s } else { nil } }
+        first.answerSpace(.batches)
+        let partOne = try await waitForPause(first, part: 1)
+        var unzipped = try contents(of: partOne.zip)
+        let progress = try XCTUnwrap(BatchProgress.load())
+        XCTAssertEqual(progress.zips, [partOne.zip.lastPathComponent])
+        XCTAssertEqual(progress.done.count, 1)
+
+        // A new exporter is what a relaunch makes; the first is left hanging,
+        // as if iOS had ended it.
+        let second = Exporter()
+        XCTAssertNotNil(second.unfinished)
+        second.resumeBatches()
+        // Part 1 is still here, so it pauses on it again.
+        _ = try await waitForPause(second, part: 1)
+        second.continueBatches(deletingZip: true)
+        let partTwo = try await waitForPause(second, part: 2)
+        unzipped.merge(try contents(of: partTwo.zip)) { _, _ in
+            XCTFail("a file was zipped twice")
+            return Data()
+        }
+        second.continueBatches(deletingZip: true)
+
+        let summary = try await wait(for: second) { if case .batched(let s) = $0 { s } else { nil } }
+        XCTAssertNil(summary.stopped)
+        XCTAssertEqual(summary.zips.count, 3)
+        XCTAssertEqual(summary.notZipped, 0)
+        unzipped.merge(try contents(of: try XCTUnwrap(summary.zips.last))) { _, _ in
+            XCTFail("a file was zipped twice")
+            return Data()
+        }
+        XCTAssertEqual(Set(unzipped.keys), Set(names))
+        XCTAssertNil(BatchProgress.load())
+        XCTAssertNil(second.unfinished)
+        // Let the abandoned run end here, so what it writes is cleaned up
+        // with this test and not in the middle of the next one.
+        first.cancel()
+        _ = try await wait(for: first) { if case .batched = $0 { true } else { nil } }
+    }
+
+    @MainActor
+    func testRelaunchingRemovesAHalfWrittenZipAndNothingElse() throws {
+        try pretendFreeSpace(0)
+        let finished = Exporter.documents.appendingPathComponent("test part 1.zip")
+        let half = Exporter.documents.appendingPathComponent("test part 2.zip")
+        for url in [finished, half] { try Data("zip".utf8).write(to: url) }
+        BatchProgress(name: "test", photos: false, videos: false, folders: [], limitedPhotoAccess: false,
+                      zips: [finished.lastPathComponent], building: half.lastPathComponent).save()
+
+        let exporter = Exporter()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finished.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: half.path))
+        XCTAssertEqual(exporter.unfinished?.zips.count, 1)
+        exporter.forgetBatches()
+        XCTAssertNil(BatchProgress.load())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finished.path))
+    }
+
+    // MARK: What the drive result allows and says
+
+    /// A file that only reached a zip on this iPhone must keep its original:
+    /// deleting it would leave nothing off the phone.
+    @MainActor
+    func testAZipKeptOnThePhoneNeverAllowsDeletingTheOriginal() async throws {
+        let source = temp.appendingPathComponent("source"), drive = temp.appendingPathComponent("drive")
+        for dir in [source, drive] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let zip = temp.appendingPathComponent("kept.zip")
+        try writeZip([("failed.txt", Data("failed".utf8))], to: zip)
+        var summary = Exporter.DriveSummary(folder: drive)
+        for name in ["copied.txt", "failed.txt"] {
+            let file = source.appendingPathComponent(name)
+            try Data(name.utf8).write(to: file)
+            summary.manifest.files[name] = file
+        }
+        try Data("copied.txt".utf8).write(to: drive.appendingPathComponent("copied.txt"))
+        summary.verified = ["copied.txt"]
+        summary.failed = ["failed.txt: the copy on the drive didn't match the original"]
+        summary.keptInZips = ["failed.txt": zip]
+        let exporter = Exporter()
+
+        exporter.deleteOriginals(summary)
+
+        let report = try await wait(for: exporter) { if case .cleaned(let r) = $0 { r } else { nil } }
+        XCTAssertEqual(report.filesDeleted, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.appendingPathComponent("copied.txt").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.appendingPathComponent("failed.txt").path))
+    }
+
+    func testTheDriveResultWarnsWheneverSomethingDidNotMakeIt() {
+        var summary = Exporter.DriveSummary(folder: temp)
+        XCTAssertNil(summary.warning)
+        summary.inICloud = 3
+        XCTAssertNil(summary.warning)
+        summary.failed = ["a: bad copy"]
+        XCTAssertEqual(summary.warning, "Finished, but not everything was copied")
+        summary.failed = []
+        summary.skipped = 1
+        XCTAssertEqual(summary.warning, "Finished, but not everything was copied")
+        summary.stopped = "The drive was disconnected."
+        XCTAssertEqual(summary.warning, "The drive was disconnected.")
+    }
+
     // MARK: Helpers
+
+    private func size(of url: URL) -> Int64 {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? -1
+    }
+
+    /// A folder of random files (random, so deflate can't shrink them).
+    private func pickedFolder(_ files: [String: Int]) throws -> PickedFolder {
+        let root = temp.appendingPathComponent("Picked")
+        for (name, count) in files {
+            let file = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var data = Data(count: count)
+            data.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+            try data.write(to: file)
+        }
+        return PickedFolder(url: root)
+    }
+
+    private func documentsNames() throws -> Set<String> {
+        Set(try FileManager.default.contentsOfDirectory(atPath: Exporter.documents.path))
+    }
+
+    /// Makes the phone look like it has `spare` bytes beyond the margin (see
+    /// PZFreeLimit), and afterwards removes only what the test put in Documents.
+    private func pretendFreeSpace(_ spare: Int64) throws {
+        let before = try documentsNames()
+        let held = before.reduce(Int64(0)) { $0 + max(size(of: Exporter.documents.appendingPathComponent($1)), 0) }
+        UserDefaults.standard.set(String(held + spare), forKey: "PZFreeLimit")
+        addTeardownBlock {
+            UserDefaults.standard.removeObject(forKey: "PZFreeLimit")
+            BatchProgress.forget()
+            for name in try self.documentsNames().subtracting(before) {
+                try FileManager.default.removeItem(at: Exporter.documents.appendingPathComponent(name))
+            }
+        }
+    }
+
+    /// The files in one of our zips, by name, read by unzipping a copy of it.
+    private func contents(of zip: URL) throws -> [String: Data] {
+        let id = UUID().uuidString
+        let copy = temp.appendingPathComponent(id + ".zip"), out = temp.appendingPathComponent(id)
+        try FileManager.default.copyItem(at: zip, to: copy)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let result = try DriveTransfer.copy(zip: copy, into: out) { _, _, _ in }
+        XCTAssertTrue(result.failed.isEmpty, "\(result.failed)")
+        return try Dictionary(uniqueKeysWithValues: result.verified.map {
+            (($0 as NSString).lastPathComponent, try Data(contentsOf: out.appendingPathComponent($0)))
+        })
+    }
+
+    @MainActor
+    private func wait<T>(for exporter: Exporter, _ match: (Exporter.State) -> T?) async throws -> T {
+        for _ in 0..<500 {
+            if let value = match(exporter.state) { return value }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        exporter.cancel()
+        throw TimedOut(state: "\(exporter.state)")
+    }
+
+    private struct TimedOut: Error { let state: String }
+
+    @MainActor
+    private func waitForPause(_ exporter: Exporter, part: Int) async throws -> Exporter.BatchPause {
+        try await wait(for: exporter) { if case .batchReady(let p) = $0, p.part == part { p } else { nil } }
+    }
 
     /// A solid-color image with the given number of frames.
     private func writeImage(frames: Int, type: UTType, to url: URL) throws {

@@ -114,7 +114,10 @@ enum DriveTransfer {
         let entries = archive.filter { $0.type == .file }
 
         let needed = entries.reduce(Int64(0)) { $0 + Int64($1.uncompressedSize) }
-        if let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+        // A URL keeps what it last read, and this one serves every part.
+        var volume = folder
+        volume.removeAllCachedResourceValues()
+        if let free = try? volume.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
            Int64(free) < needed + 50_000_000 {
             throw DriveFull(needed: needed, free: Int64(free))
         }

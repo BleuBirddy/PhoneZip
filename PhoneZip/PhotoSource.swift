@@ -19,6 +19,8 @@ enum PhotoSource {
         var taken: Date? = nil
         /// When the photo was last changed (edited, cropped, favorited...).
         var modified: Date? = nil
+        /// A video's length; 0 for photos.
+        var seconds: Double = 0
         /// Set in Save Space mode: re-encode this file before zipping it.
         var shrink: Shrinker.Kind? = nil
         /// Where the untouched file goes if re-encoding fails. A shrunk photo
@@ -109,6 +111,7 @@ enum PhotoSource {
                 }
                 item.taken = asset.creationDate
                 item.modified = asset.modificationDate
+                item.seconds = asset.duration
                 result.append(item)
             }
         }
@@ -177,6 +180,15 @@ enum PhotoSource {
         }
         if picked.isEmpty, let any = all.first { picked.append(named(any)) }
         return picked
+    }
+
+    /// A resource's size without reading it. PhotoKit has no public property
+    /// for this; "fileSize" is undocumented, so it is only asked for when the
+    /// object says it has it (a missing key would crash). 0 means unknown.
+    static func reportedSize(_ resource: PHAssetResource) -> Int64 {
+        guard resource.responds(to: NSSelectorFromString("fileSize")),
+              let size = resource.value(forKey: "fileSize") as? NSNumber else { return 0 }
+        return size.int64Value
     }
 
     /// Copies one resource to a local file. A file kept only in iCloud
